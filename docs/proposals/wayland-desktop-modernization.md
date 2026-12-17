@@ -9,7 +9,8 @@ This proposal outlines work for review. No implementation or benchmark results a
 - **Wayland:** Build a native Smithay compositor with XWayland support, fractional scaling, VRR, explicit synchronization and direct scanout where supported. Retain the existing X11 session during migration.
 - **Security:** Harden lockscreen unlock authorization and error handling. Enforce required sandbox features, improve seccomp and peer identity checks, review privileged helpers and handle IPC failures reliably.
 - **Performance:** Improve rendering, animation timing, frame pacing, memory use, idle wakeups and power consumption. Measure gaming performance on physical hardware.
-- **UI modernization:** Refine typography, spacing, icons and controls. Remove visual clutter and inconsistent styling. Improve keyboard navigation, screen reader support and mixed DPI scaling.
+- **UI modernization:** Establish a coherent visual system with typography, spacing, icon sizes, colors and component states. Refresh Settings, Explorer, Start Menu and shell panels with clearer hierarchy and consistent controls. Improve keyboard navigation, screen reader support and mixed DPI scaling.
+- **Visual cleanup:** Remove redundant badges, decorative gradients, excessive glow, unnecessary borders and competing accents where they obscure content. Simplify crowded layouts, use subtle transitions with reduced-motion support, and preserve NFUA's distinct identity. Review before and after screenshots in light and dark themes.
 - **Taskbar:** Add adjustable transparency, optional blur, smooth transitions, configurable placement and automatic contrast.
 - **System Apps Manager:** Support safe disabling, uninstalling, reinstalling and restoring individual NFUA apps. Account for shared multicall binaries, dependencies and essential services.
 - **Reliability:** Improve crash recovery, frozen process recovery, configuration handling and rollback.
